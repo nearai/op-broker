@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <rect x="4" y="4" width="112" height="112" rx="28" fill="#12161E" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+  <rect x="14" y="14" width="92" height="92" rx="20" fill="#171C26" stroke="#1A8CFF" stroke-opacity="0.35" stroke-width="1.5"/>
+  <!-- Outer Touch ID arc -->
+  <path d="M35 64C35 50.193 46.193 39 60 39C73.807 39 85 50.193 85 64C85 71 83 77 79 82" stroke="#1A8CFF" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- Mid Touch ID arc -->
+  <path d="M44 64C44 55.163 51.163 48 60 48C68.837 48 76 55.163 76 64C76 72 72.5 79 67 84" stroke="#F3F3F2" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- Inner key core -->
+  <path d="M53 64C53 60.134 56.134 57 60 57C63.866 57 67 60.134 67 64C67 71 63 78 56 84" stroke="#22C55E" stroke-width="4.5" stroke-linecap="round"/>
+  <circle cx="60" cy="64" r="3.5" fill="#22C55E"/>
+  <!-- Subtle left ridge -->
+  <path d="M43 75C45.5 78.5 47 81.5 47 84" stroke="#1A8CFF" stroke-opacity="0.7" stroke-width="4.5" stroke-linecap="round"/>
+</svg>
