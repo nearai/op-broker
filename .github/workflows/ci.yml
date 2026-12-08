@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Lint Python and shell scripts
+        run: make lint
+      - name: Run unit and integration tests
+        run: make test
+      - name: Build Swift Touch ID helper (macOS)
+        if: runner.os == 'macos-latest'
+        run: make build
+      - name: Verify AgentSecrets CLI usage exit code (macOS)
+        if: runner.os == 'macos-latest'
+        run: |
+          set +e
+          ./bin/AgentSecrets
+          rc=$?
+          set -e
+          test "$rc" -eq 64

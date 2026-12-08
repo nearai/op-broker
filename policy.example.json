@@ -1,0 +1,18 @@
+{
+  "host_label": "devbox",
+  "op_path": "",
+  "allowed_vaults": ["*"],
+  "ssh_keys": [
+    "devbox-ssh",
+    "devbox-git-signing"
+  ],
+  "key_settings": {
+    "devbox-git-signing": {
+      "cache_seconds": 900,
+      "git_signing_only": true
+    }
+  },
+  "approval_cache_seconds": 0,
+  "ssh_approval_max_minutes": 30,
+  "approval_timeout_seconds": 60
+}

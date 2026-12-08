@@ -1,0 +1,19 @@
+# Runtime state and secrets (never commit)
+policy.json
+known_hosts
+audit.log
+*.sock
+logs/
+
+# Built macOS binary
+bin/AgentSecrets
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# macOS / editors
+.DS_Store
+*.swp
+*.bak*

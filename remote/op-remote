@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""op-remote (also installed as `op`): 1Password secrets and SSH on a remote host,
+approved with Touch ID on macOS.
+
+Every request shows a Touch ID prompt on the Mac describing what is being accessed.
+Nothing is stored on the remote host. If the Mac is asleep or offline, requests fail.
+
+  op read [-n] [-o FILE] [--reason TEXT] op://Vault/Item/field
+  op run [--env-file FILE]... [--reason TEXT] -- COMMAND [ARGS...]
+        Environment variables whose value is an op:// reference (from the current
+        environment or the env files) are resolved with one approval, then COMMAND runs.
+  op inject [-i TEMPLATE] [-o FILE] [--reason TEXT]
+        Replaces {{ op://... }} placeholders (template from -i or stdin).
+  op ssh-request --reason TEXT [--minutes N] HOST...
+        Asks once to log in to these hosts for N minutes (default 15, usually 30 at most).
+        HOST is a name from the Mac's broker known_hosts; include any jump hosts. Once
+        approved, ssh, scp, rsync, etc. to those hosts do not prompt until the approval
+        ends. Prints an ID for ssh-done.
+  op ssh-done ID
+        Ends a timed SSH approval early. Run it as soon as the work is finished.
+  op status
+        Checks that the Mac broker and SSH agent are reachable, and lists any active
+        timed SSH approvals (no prompt).
+
+--reason (or $OP_REMOTE_REASON) is shown in the Touch ID prompt: state why in one short
+sentence (for ssh-request, at most 100 characters).
+SSH keys from 1Password: ssh uses ~/.op-broker/ssh-agent.sock (configured in ~/.ssh/config).
+Without ssh-request, every ssh login prompts with no reason shown.
+"""
+import json
+import os
+import re
+import socket
+import sys
+
+BROKER_DIR = os.path.expanduser(os.environ.get("OP_BROKER_DIR", "~/.op-broker"))
+SOCK = os.environ.get("OP_REMOTE_SOCK", os.path.join(BROKER_DIR, "secrets.sock"))
+AGENT_SOCK = os.environ.get("OP_REMOTE_AGENT_SOCK", os.path.join(BROKER_DIR, "ssh-agent.sock"))
+PLACEHOLDER = re.compile(r"\{\{\s*(op://[^}]+?)\s*\}\}")
+
+
+def die(msg, code=1):
+    sys.stderr.write(f"op-remote: {msg}\n")
+    sys.exit(code)
+
+
+def proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def who():
+    home = os.path.expanduser("~")
+    cwd = os.getcwd()
+    if cwd == home or cwd.startswith(home + "/"):
+        cwd = "~" + cwd[len(home):]
+    info = {"pid": os.getpid(), "cwd": cwd, "cmd": proc_cmdline(os.getppid())[:120]}
+    pid = os.getppid()
+    for _ in range(15):
+        if pid <= 1:
+            break
+        cmd = proc_cmdline(pid)
+        if "ccd-cli" in cmd or re.search(r"(^|/)claude(\s|$)", cmd):
+            info["agent"] = "Claude Code session"
+            break
+        if re.search(r"(^|/)codex(\s|$)", cmd):
+            info["agent"] = "Codex session"
+            break
+        pid = proc_ppid(pid)
+    if os.environ.get("OP_REMOTE_AGENT"):
+        info["agent"] = os.environ["OP_REMOTE_AGENT"]
+    return info
+
+
+def request(payload, timeout=180):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(SOCK)
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        die("can't reach the Mac broker (tunnel down, or the Mac is asleep/offline)")
+    buf = b""
+    try:
+        with s:
+            s.sendall((json.dumps(payload) + "\n").encode())
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+    except socket.timeout:
+        die("timed out waiting for approval on the Mac")
+    if not buf:
+        die("the Mac broker closed the connection without answering")
+    return json.loads(buf)
+
+
+def resolve(refs, reason):
+    resp = request({"v": 1, "action": "read", "refs": refs, "who": who(), "why": reason})
+    if not resp.get("ok"):
+        die(resp.get("error", "request failed"))
+    return resp["values"]
+
+
+def parse(args, valued, flags):
+    """Tiny option parser: returns (options, positionals, after_double_dash)."""
+    opts, pos, rest, i = {}, [], None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            rest = args[i + 1:]
+            break
+        name, eq, val = a.partition("=")
+        if name in valued:
+            if not eq:
+                if i + 1 >= len(args):
+                    die(f"{a} needs a value", 2)
+                i += 1
+                val = args[i]
+            opts.setdefault(name, []).append(val)
+        elif a in flags:
+            opts[a] = True
+        elif a.startswith("-") and a != "-":
+            die(f"unknown option {a}", 2)
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos, rest
+
+
+def write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+
+
+def reason_of(opts):
+    return (opts.get("--reason") or [None])[-1] or os.environ.get("OP_REMOTE_REASON")
+
+
+def cmd_read(args):
+    opts, pos, _ = parse(args, {"--reason", "-o", "--out-file"}, {"-n", "--no-newline"})
+    if len(pos) != 1:
+        die("usage: op read [-n] [-o FILE] [--reason TEXT] op://Vault/Item/field", 2)
+    value = resolve([pos[0]], reason_of(opts))[pos[0]]
+    out = (opts.get("-o") or opts.get("--out-file") or [None])[-1]
+    if out:
+        write_private(out, value)
+    else:
+        sys.stdout.write(value if ("-n" in opts or "--no-newline" in opts) else value + "\n")
+
+
+def read_env_file(path):
+    env = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                key, _, value = line.partition("=")
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                env[key.strip()] = value
+    except OSError as e:
+        die(f"cannot read env file {path}: {e}")
+    return env
+
+
+def cmd_run(args):
+    opts, _, command = parse(args, {"--reason", "--env-file"}, {"--no-masking"})
+    if not command:
+        die("usage: op run [--env-file FILE]... [--reason TEXT] -- COMMAND [ARGS...]", 2)
+    env = dict(os.environ)
+    for path in opts.get("--env-file", []):
+        env.update(read_env_file(path))
+    refs = sorted({v for v in env.values() if v.startswith("op://")})
+    if refs:
+        values = resolve(refs, reason_of(opts))
+        env = {k: values.get(v, v) for k, v in env.items()}
+    try:
+        os.execvpe(command[0], command, env)
+    except FileNotFoundError:
+        die(f"command not found: {command[0]}", 127)
+
+
+def cmd_inject(args):
+    opts, _, _ = parse(args, {"--reason", "-i", "--in-file", "-o", "--out-file"}, set())
+    src = (opts.get("-i") or opts.get("--in-file") or [None])[-1]
+    if src:
+        try:
+            with open(src) as f:
+                template = f.read()
+        except OSError as e:
+            die(f"cannot read template {src}: {e}")
+    else:
+        template = sys.stdin.read()
+    refs = sorted(set(PLACEHOLDER.findall(template)))
+    values = resolve(refs, reason_of(opts)) if refs else {}
+    result = PLACEHOLDER.sub(lambda m: values[m.group(1)], template)
+    out = (opts.get("-o") or opts.get("--out-file") or [None])[-1]
+    if out:
+        write_private(out, result)
+    else:
+        sys.stdout.write(result)
+
+
+def cmd_ssh_request(args):
+    opts, hosts, _ = parse(args, {"--reason", "--minutes"}, set())
+    reason = reason_of(opts)
+    minutes = (opts.get("--minutes") or ["15"])[-1]
+    if not hosts or not reason or not re.fullmatch("[0-9]{1,4}", minutes):
+        die("usage: op ssh-request --reason TEXT [--minutes N] HOST...", 2)
+    resp = request({"v": 1, "action": "ssh-request", "hosts": hosts, "minutes": int(minutes),
+                    "who": who(), "why": reason})
+    if not resp.get("ok"):
+        die(resp.get("error", "request failed"))
+    print(f"Approved for {resp['minutes']} min: {', '.join(resp['hosts'])}")
+    print(f"Run ssh as usual. As soon as you're done: op ssh-done {resp['id']}")
+
+
+def cmd_ssh_done(args):
+    if len(args) != 1 or args[0].startswith("-"):
+        die("usage: op ssh-done ID", 2)
+    resp = request({"v": 1, "action": "ssh-done", "id": args[0]}, timeout=10)
+    if not resp.get("ok"):
+        die(resp.get("error", "request failed"))
+    print(f"Ended SSH approval {args[0]}")
+
+
+def cmd_status(_args):
+    resp = request({"v": 1, "action": "ping"}, timeout=10)
+    print(f"secrets: OK, Mac broker reachable (host label: {resp.get('host_label')})")
+    for a in resp.get("approvals") or []:
+        left = (a["seconds_left"] + 59) // 60
+        print(f"ssh approval {a['id']}: {', '.join(a['hosts'])}; up to {left} min left; {a['why']}")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(AGENT_SOCK)
+        print(f"ssh agent: OK ({AGENT_SOCK})")
+    except OSError as e:
+        print(f"ssh agent: unreachable ({e})")
+    finally:
+        s.close()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    commands = {"read": cmd_read, "run": cmd_run, "inject": cmd_inject,
+                "ssh-request": cmd_ssh_request, "ssh-done": cmd_ssh_done, "status": cmd_status}
+    if argv[0] not in commands:
+        die(f"'{argv[0]}' is not supported here. This host has no 1Password session of its own: "
+            "use `op read`, `op run`, `op inject`, `op ssh-request`, `op ssh-done`, or `op status`; "
+            "each request is approved with Touch ID on the Mac.", 2)
+    commands[argv[0]](argv[1:])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
