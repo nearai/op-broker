@@ -23,15 +23,9 @@
   <a href="#faq">FAQ</a>
 </p>
 
-<br />
-
-<a href="docs/assets/op-broker-launch.mp4">
-  <img src="docs/assets/preview-video.png" alt="Watch the 44-second op-broker walkthrough" width="860" />
-</a>
-
-<p><sub><a href="docs/assets/op-broker-launch.mp4">▶ Watch the 44-second walkthrough (1080p MP4 with audio)</a></sub></p>
-
 </div>
+
+https://github.com/user-attachments/assets/af1527b3-b271-4b35-b175-c5e918942491
 
 ---
 
