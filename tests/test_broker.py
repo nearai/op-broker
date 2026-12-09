@@ -172,8 +172,24 @@ class BrokerUnitTests(unittest.TestCase):
             "python3 app.py",
         )
 
+    def test_sanitize_who_bounds_and_drops_extra_fields(self):
+        huge = {
+            "agent": "A" * 500,
+            "cmd": "B" * 500,
+            "cwd": "C" * 500,
+            "pid": 1234,
+            "junk": "X" * 50000,
+        }
+        s = broker.sanitize_who(huge)
+        self.assertEqual(set(s.keys()), {"agent", "cmd", "cwd", "pid"})
+        self.assertEqual(len(s["agent"]), 60)
+        self.assertEqual(len(s["cmd"]), 120)
+        self.assertEqual(len(s["cwd"]), 120)
+        self.assertEqual(s["pid"], 1234)
+        self.assertIsNone(broker.sanitize_who("not-a-dict"))
+
     def test_approval_dual_clock(self):
-        a = broker.Approval([("login", "k", "fp")], 60, {"hosts": ["web01"], "why": "deploy"})
+        a = broker.Approval([("login", "k", "fp", "alice")], 60, {"hosts": ["alice@web01"], "why": "deploy"})
         self.assertGreater(a.seconds_left(), 50)
         # Simulates wall clock moving backwards
         a.start = time.time() + 100
@@ -196,6 +212,8 @@ class BrokerUnitTests(unittest.TestCase):
         req = make_hostbound_sign_request(key, hostkey, user=b"deploy")
         self.assertEqual(broker.login_target(req), (broker.fingerprint(hostkey), "deploy"))
 
+        # Empty user must return None
+        self.assertIsNone(broker.login_target(make_hostbound_sign_request(key, hostkey, user=b"")))
         # Legacy non-hostbound publickey must return None
         self.assertIsNone(broker.login_target(make_legacy_login_sign_request(key)))
         # signed=0 must return None
@@ -207,7 +225,6 @@ class BrokerUnitTests(unittest.TestCase):
         )
         # Trailing garbage inside signed data must return None
         bad = make_hostbound_sign_request(key, hostkey)
-        # Append extra byte to data field by rebuilding with extra byte
         key_s = put_string(key)
         data_len = struct.unpack(">I", bad[1 + len(key_s):5 + len(key_s)])[0]
         data = bad[5 + len(key_s):5 + len(key_s) + data_len] + b"X"
@@ -234,6 +251,18 @@ class BrokerUnitTests(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_tunnel_sh_disables_agent_forwarding_and_multiplexing(self):
+        script = (REPO_ROOT / "tunnel.sh").read_text()
+        for required in (
+            "-a",
+            "-o ForwardAgent=no",
+            "-o ForwardX11=no",
+            "-o ControlMaster=no",
+            "-o ControlPath=none",
+            "-o ControlPersist=no",
+        ):
+            self.assertIn(required, script)
+
 
 class BrokerIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -241,11 +270,11 @@ class BrokerIntegrationTests(unittest.TestCase):
         self.base = Path(self.tmpdir.name)
 
         self.login_key = make_ed25519_blob(b"L")
+        self.alt_login_key = make_ed25519_blob(b"A")
         self.git_key = make_ed25519_blob(b"G")
         self.hidden_key = make_ed25519_blob(b"X")
         self.web01_hostkey = make_ed25519_blob(b"1")
         self.db01_hostkey = make_ed25519_blob(b"2")
-        self.unlisted_hostkey = make_ed25519_blob(b"9")
 
         # Mock upstream SSH agent
         self.upstream_sock = str(self.base / "upstream.sock")
@@ -253,6 +282,7 @@ class BrokerIntegrationTests(unittest.TestCase):
             self.upstream_sock,
             [
                 (self.login_key, "devbox-ssh"),
+                (self.alt_login_key, "staging-ssh"),
                 (self.git_key, "devbox-git-signing"),
                 (self.hidden_key, "personal-vault-key"),
             ],
@@ -286,6 +316,11 @@ class BrokerIntegrationTests(unittest.TestCase):
             "secrets = {\n"
             "    'op://Agents/Staging API/token': 'SUPER_SECRET_TOKEN_42',\n"
             "    'op://Agents/DB/password': 'DB_PASS_99',\n"
+            "    'op://Agents/S1/v': 'v1',\n"
+            "    'op://Agents/S2/v': 'v2',\n"
+            "    'op://Agents/S3/v': 'v3',\n"
+            "    'op://Agents/Prod DB/password': 'PROD_PASS',\n"
+            "    'op://Age/Substr/leak': 'SHOULD_NEVER_LEAK',\n"
             "    'op://Private/Bank/pin': '0000',\n"
             "}\n"
             "if ref in secrets:\n"
@@ -321,6 +356,7 @@ class BrokerIntegrationTests(unittest.TestCase):
         env["OP_BROKER_UPSTREAM_AGENT"] = self.upstream_sock
         env["OP_BROKER_SSH_CONFIG"] = str(self.base / "no-ssh-config")
         env["OP_BROKER_SSH_KNOWN_HOSTS"] = str(self.base / "no-ssh-known-hosts")
+        env["OP_BROKER_MAX_AUDIT_BYTES"] = "4096"
 
         self.proc = subprocess.Popen(
             [sys.executable, str(REPO_ROOT / "broker.py")],
@@ -387,9 +423,41 @@ class BrokerIntegrationTests(unittest.TestCase):
         self.assertTrue(resp["ok"])
         self.assertEqual(resp["host_label"], "testbox")
         self.assertEqual(resp["approvals"], [])
+        self.assertNotIn("policy_error", resp)
+
+    def test_secret_read_shows_all_refs_never_hides_and_shows_cache_window(self):
+        # 4 secrets must ALL appear verbatim in the Touch ID prompt (no "+1 more"!)
+        refs = [
+            "op://Agents/S1/v",
+            "op://Agents/S2/v",
+            "op://Agents/S3/v",
+            "op://Agents/Prod DB/password",
+        ]
+        resp = self.secrets_call({"v": 1, "action": "read", "refs": refs, "why": "test"})
+        self.assertTrue(resp["ok"])
+        prompts = self.read_prompts()
+        self.assertEqual(len(prompts), 1)
+        for ref in refs:
+            self.assertIn(ref, prompts[0])
+        self.assertNotIn("more", prompts[0])
+
+        # Oversized batch (> MAX_SECRETS_TEXT) MUST be rejected without prompting
+        self.clear_prompts()
+        huge_refs = [f"op://Agents/VeryLongSecretItemNameNumber{i:02d}/password_field" for i in range(10)]
+        resp = self.secrets_call({"v": 1, "action": "read", "refs": huge_refs})
+        self.assertFalse(resp["ok"])
+        self.assertIn("too many secrets", resp["error"])
+        self.assertEqual(self.read_prompts(), [])
+
+        # When approval_cache_seconds > 0, prompt must state the fixed cache window
+        policy = json.loads(self.policy_path.read_text())
+        policy["approval_cache_seconds"] = 300
+        self.write_policy(policy)
+        resp = self.secrets_call({"v": 1, "action": "read", "refs": ["op://Agents/S1/v"]})
+        self.assertTrue(resp["ok"])
+        self.assertIn("for 5 min", self.read_prompts()[-1])
 
     def test_secret_read_approved_denied_and_vault_blocked(self):
-        # Approved secret read
         resp = self.secrets_call({
             "v": 1,
             "action": "read",
@@ -429,6 +497,59 @@ class BrokerIntegrationTests(unittest.TestCase):
         self.assertFalse(resp["ok"])
         self.assertIn("not approved", resp["error"])
 
+    def test_corrupt_or_mistyped_policy_fails_closed(self):
+        # Syntax error in policy.json MUST fail closed (NOT fall back to allowing vaults!)
+        self.policy_path.write_text("{not valid json,")
+        ping = self.secrets_call({"v": 1, "action": "ping"})
+        self.assertTrue(ping["ok"])
+        self.assertIn("policy_error", ping)
+
+        resp = self.secrets_call({"v": 1, "action": "read", "refs": ["op://Agents/DB/password"]})
+        self.assertFalse(resp["ok"])
+        self.assertIn("failing closed", resp["error"])
+        self.assertEqual(self.read_prompts(), [])
+
+        # Type confusion: "allowed_vaults": "Agents" (string, not list) must NOT match "Age"
+        self.write_policy({
+            "host_label": "testbox",
+            "op_path": str(self.mock_op),
+            "allowed_vaults": "Agents",
+            "ssh_keys": "devbox-ssh",
+        })
+        resp = self.secrets_call({"v": 1, "action": "read", "refs": ["op://Age/Substr/leak"]})
+        self.assertFalse(resp["ok"])
+        self.assertIn("failing closed", resp["error"])
+        self.assertEqual(self.read_prompts(), [])
+
+        # Mistyped ssh_keys exposes 0 keys
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(self.agent_sock)
+            broker.send_msg(s, bytes([broker.SSH_AGENTC_REQUEST_IDENTITIES]))
+            ans = broker.recv_msg(s)
+            self.assertEqual(ans[0], broker.SSH_AGENT_IDENTITIES_ANSWER)
+            self.assertEqual(struct.unpack(">I", ans[1:5])[0], 0)
+
+    def test_audit_log_bounded_and_rotates(self):
+        # Flood blocked requests with massive untrusted `who` payloads
+        giant_who = {"agent": "X" * 10000, "extra": "Y" * 40000}
+        for _ in range(30):
+            resp = self.secrets_call({
+                "v": 1,
+                "action": "read",
+                "refs": ["op://Private/Bank/pin"],
+                "who": giant_who,
+            })
+            self.assertFalse(resp["ok"])
+
+        audit_file = self.base / "audit.log"
+        rotated_file = self.base / "audit.log.1"
+        self.assertTrue(rotated_file.exists(), "audit.log should rotate once exceeding MAX_AUDIT_BYTES")
+        self.assertLessEqual(audit_file.stat().st_size, 4096)
+        self.assertLessEqual(rotated_file.stat().st_size, 4096)
+        # Verify each logged line is compact (not 40 KB)
+        for line in audit_file.read_text().splitlines():
+            self.assertLess(len(line), 600)
+
     def test_ssh_agent_filtering_and_git_signing_only(self):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.agent_sock)
@@ -436,7 +557,7 @@ class BrokerIntegrationTests(unittest.TestCase):
             resp = broker.recv_msg(s)
             self.assertEqual(resp[0], broker.SSH_AGENT_IDENTITIES_ANSWER)
             (count,) = struct.unpack(">I", resp[1:5])
-            self.assertEqual(count, 2)  # personal-vault-key is hidden!
+            self.assertEqual(count, 2)
             off = 5
             names = []
             for _ in range(count):
@@ -464,13 +585,13 @@ class BrokerIntegrationTests(unittest.TestCase):
             self.assertEqual(len(self.read_prompts()), 1)
             self.assertIn("for 15 min", self.read_prompts()[0])
 
-            # Second git sign is covered by cache (no second prompt)
+            # Second git sign is covered by fixed cache window (no second prompt)
             broker.send_msg(s, make_sshsig_sign_request(self.git_key, b"git"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
 
-            # Mutating agent commands (e.g., add/remove identities) are refused
-            broker.send_msg(s, bytes([19]))  # SSH_AGENTC_REMOVE_ALL_IDENTITIES
+            # Mutating agent commands (e.g., remove identities) are refused
+            broker.send_msg(s, bytes([19]))
             self.assertEqual(broker.recv_msg(s), broker.FAILURE)
 
             # Hot-removing a key from policy.json immediately blocks signing on open connection
@@ -482,12 +603,24 @@ class BrokerIntegrationTests(unittest.TestCase):
             self.assertEqual(broker.recv_msg(s), broker.FAILURE)
             self.assertEqual(self.read_prompts(), [])
 
-    def test_timed_ssh_approval_hostbound_enforcement_and_revocation(self):
+    def test_timed_ssh_approval_user_host_key_binding_and_revocation(self):
+        # Bare host without user MUST be rejected
+        resp = self.secrets_call({
+            "v": 1,
+            "action": "ssh-request",
+            "hosts": ["web01"],
+            "minutes": 10,
+            "why": "check logs",
+        })
+        self.assertFalse(resp["ok"])
+        self.assertIn("user@host", resp["error"])
+        self.assertEqual(self.read_prompts(), [])
+
         # Unknown host rejected without prompting
         resp = self.secrets_call({
             "v": 1,
             "action": "ssh-request",
-            "hosts": ["unknown-box"],
+            "hosts": ["deploy@unknown-box"],
             "minutes": 10,
             "why": "check logs",
         })
@@ -500,60 +633,85 @@ class BrokerIntegrationTests(unittest.TestCase):
             resp = self.secrets_call({
                 "v": 1,
                 "action": "ssh-request",
-                "hosts": ["web01"],
+                "hosts": ["deploy@web01"],
                 "minutes": bad_min,
                 "why": "deploy",
             })
             self.assertFalse(resp["ok"])
 
-        # Approve web01 for 10 min (quotes in reason must be sanitized to single quotes)
+        # Enable two login keys to verify explicit key scoping too
+        policy = json.loads(self.policy_path.read_text())
+        policy["ssh_keys"] = ["devbox-ssh", "staging-ssh", "devbox-git-signing"]
+        self.write_policy(policy)
+
+        # Approve deploy@web01 with ONLY devbox-ssh (quotes in reason sanitized)
         resp = self.secrets_call({
             "v": 1,
             "action": "ssh-request",
-            "hosts": ["web01"],
+            "hosts": ["deploy@web01"],
+            "keys": ["devbox-ssh"],
             "minutes": 10,
             "why": 'Deploy "v2" release',
             "who": {"agent": "DeployBot"},
         })
         self.assertTrue(resp["ok"])
         approval_id = resp["id"]
-        self.assertEqual(resp["hosts"], ["web01"])
+        self.assertEqual(resp["hosts"], ["deploy@web01"])
+        self.assertEqual(resp["keys"], ["devbox-ssh"])
         prompts = self.read_prompts()
         self.assertEqual(len(prompts), 1)
+        self.assertIn('log into deploy@web01 with SSH key "devbox-ssh"', prompts[0])
         self.assertIn("Reason: \u201cDeploy 'v2' release\u201d", prompts[0])
 
-        # Verify ping reports the running approval
+        # Verify ping reports the running approval with user@host and keys
         ping = self.secrets_call({"v": 1, "action": "ping"})
         self.assertEqual(len(ping["approvals"]), 1)
         self.assertEqual(ping["approvals"][0]["id"], approval_id)
+        self.assertEqual(ping["approvals"][0]["hosts"], ["deploy@web01"])
+        self.assertEqual(ping["approvals"][0]["keys"], ["devbox-ssh"])
 
-        # Hostbound login to approved web01 skips Touch ID prompt!
         self.clear_prompts()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.agent_sock)
-            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey))
+
+            # Matching (devbox-ssh, web01, deploy) skips Touch ID prompt!
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey, user=b"deploy"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(self.read_prompts(), [])
 
-            # Hostbound login to UNAPPROVED db01 still prompts!
-            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.db01_hostkey))
+            # Different USER (root@web01) MUST prompt and display root@web01!
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey, user=b"root"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
-            self.assertIn("log into db01", self.read_prompts()[0])
+            self.assertIn("log into root@web01", self.read_prompts()[0])
 
-            # Legacy non-hostbound login MUST still prompt even though web01 is approved!
+            # Different KEY (staging-ssh for deploy@web01) MUST prompt!
             self.clear_prompts()
-            broker.send_msg(s, make_legacy_login_sign_request(self.login_key))
+            broker.send_msg(s, make_hostbound_sign_request(self.alt_login_key, self.web01_hostkey, user=b"deploy"))
+            self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
+            self.assertEqual(len(self.read_prompts()), 1)
+            self.assertIn('SSH key "staging-ssh" to log into deploy@web01', self.read_prompts()[0])
+
+            # Different HOST (deploy@db01) MUST prompt!
+            self.clear_prompts()
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.db01_hostkey, user=b"deploy"))
+            self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
+            self.assertEqual(len(self.read_prompts()), 1)
+            self.assertIn("log into deploy@db01", self.read_prompts()[0])
+
+            # Legacy non-hostbound login MUST still prompt!
+            self.clear_prompts()
+            broker.send_msg(s, make_legacy_login_sign_request(self.login_key, user=b"deploy"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
 
-        # Forwarded agent (ssh -A) MUST still prompt even for approved web01!
+        # Forwarded agent (ssh -A) MUST still prompt even for approved deploy@web01!
         self.clear_prompts()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.agent_sock)
             broker.send_msg(s, make_session_bind_ext(self.db01_hostkey, is_forwarding=True))
             self.assertEqual(broker.recv_msg(s), broker.FAILURE)
-            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey))
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey, user=b"deploy"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
             self.assertIn("asked from db01", self.read_prompts()[0])
@@ -564,11 +722,11 @@ class BrokerIntegrationTests(unittest.TestCase):
         done_again = self.secrets_call({"v": 1, "action": "ssh-done", "id": approval_id})
         self.assertFalse(done_again["ok"])
 
-        # After revocation, web01 login prompts again
+        # After revocation, deploy@web01 login prompts again
         self.clear_prompts()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.agent_sock)
-            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey))
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey, user=b"deploy"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
 
@@ -576,7 +734,7 @@ class BrokerIntegrationTests(unittest.TestCase):
         resp = self.secrets_call({
             "v": 1,
             "action": "ssh-request",
-            "hosts": ["web01"],
+            "hosts": ["deploy@web01"],
             "minutes": 10,
             "why": "maintenance",
         })
@@ -589,11 +747,10 @@ class BrokerIntegrationTests(unittest.TestCase):
         ping = self.secrets_call({"v": 1, "action": "ping"})
         self.assertEqual(ping["approvals"], [])
 
-        # Login to web01 now prompts again
         self.clear_prompts()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.agent_sock)
-            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey))
+            broker.send_msg(s, make_hostbound_sign_request(self.login_key, self.web01_hostkey, user=b"deploy"))
             self.assertEqual(broker.recv_msg(s)[0], FakeUpstreamAgent.SSH_AGENT_SIGN_RESPONSE)
             self.assertEqual(len(self.read_prompts()), 1)
 

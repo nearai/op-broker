@@ -20,8 +20,9 @@ and require Touch ID approval on the Mac.
 
 ### SSH to other hosts
 - For a task that needs multiple SSH/SCP/rsync commands, request one timed approval upfront:
-  `op ssh-request --reason "<short reason>" --minutes <N> <host1> [host2 ...]`
-  (include any jump/bastion hosts; keep `<N>` as small as practical).
+  `op ssh-request --reason "<short reason>" --minutes <N> [user@]<host1> [[user@]<host2> ...]`
+  (include any jump/bastion hosts; keep `<N>` as small as practical; `op-remote` resolves the
+  default username from `~/.ssh/config` if omitted).
 - As soon as the task finishes, revoke the approval early:
   `op ssh-done <id>`
 - Use `op status` to check whether the Mac broker and SSH agent are reachable and list active

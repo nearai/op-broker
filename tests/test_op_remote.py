@@ -51,6 +51,9 @@ class OpRemoteIntegrationTests(unittest.TestCase):
             "if ref in secrets:\n"
             "    sys.stdout.write(secrets[ref])\n"
             "    sys.exit(0)\n"
+            "if ref.startswith('op://Dev/LongSecretItem'):\n"
+            "    sys.stdout.write('val-' + ref.rsplit('/', 1)[-1])\n"
+            "    sys.exit(0)\n"
             "sys.stderr.write('not found\\n')\n"
             "sys.exit(1)\n"
         )
@@ -137,7 +140,7 @@ class OpRemoteIntegrationTests(unittest.TestCase):
         self.assertIn("secrets: OK, Mac broker reachable (host label: devbox)", r.stdout)
         self.assertIn("ssh agent: OK", r.stdout)
 
-    def test_read_stdout_no_newline_and_outfile(self):
+    def test_read_stdout_no_newline_outfile_and_refuses_symlink(self):
         r = self.run_cli("read", "--reason", "unit test", "op://Dev/API/token")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "tok-123\n")
@@ -152,7 +155,16 @@ class OpRemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(out.read_text(), "tok-123")
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
 
-    def test_run_batches_env_refs_into_single_prompt(self):
+        # -o must refuse to follow symlinks (O_NOFOLLOW)
+        target = self.base / "target.txt"
+        target.write_text("original")
+        link = self.base / "link.txt"
+        os.symlink(target, link)
+        r = self.run_cli("read", "-o", str(link), "op://Dev/API/token")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(target.read_text(), "original")
+
+    def test_run_batches_env_refs_and_chunks_large_sets(self):
         env_file = self.base / ".env"
         env_file.write_text(
             "# comment\n"
@@ -168,6 +180,24 @@ class OpRemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "tok-123 db-456 hello")
         self.assertEqual(len(self.approver_log.read_text().splitlines()), 1)
+
+        # Large .env exceeding single-prompt text budget splits cleanly so EVERY ref is shown!
+        self.approver_log.unlink()
+        big_env = self.base / ".env.big"
+        refs = [f"op://Dev/LongSecretItemNameForTestingBatching{i:02d}/f{i}" for i in range(8)]
+        big_env.write_text("\n".join(f"K{i}={ref}" for i, ref in enumerate(refs)) + "\n")
+        r2 = self.run_cli(
+            "run", "--env-file", str(big_env), "--reason", "big batch", "--",
+            sys.executable, "-c",
+            "import os; print(','.join(os.environ[f'K{i}'] for i in range(8)))",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), ",".join(f"val-f{i}" for i in range(8)))
+        prompts = self.approver_log.read_text().splitlines()
+        self.assertGreaterEqual(len(prompts), 2)
+        all_prompt_text = "\n".join(prompts)
+        for ref in refs:
+            self.assertIn(ref, all_prompt_text)
 
     def test_inject_stdin_and_file(self):
         r = self.run_cli(
@@ -185,19 +215,28 @@ class OpRemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(out.read_text(), "k: tok-123\n")
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
 
-    def test_ssh_request_status_and_done(self):
-        r = self.run_cli("ssh-request", "--reason", "Deploy service", "--minutes", "5", "web01")
+    def test_ssh_request_user_resolution_status_and_done(self):
+        # Explicit user@host
+        r = self.run_cli(
+            "ssh-request", "--reason", "Deploy service", "--minutes", "5",
+            "--key", "devbox-ssh", "deploy@web01",
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Approved for 5 min: web01", r.stdout)
+        self.assertIn("Approved for 5 min (key: devbox-ssh): deploy@web01", r.stdout)
         approval_id = r.stdout.strip().split()[-1]
 
         st = self.run_cli("status")
         self.assertEqual(st.returncode, 0, st.stderr)
-        self.assertIn(f"ssh approval {approval_id}: web01", st.stdout)
+        self.assertIn(f"ssh approval {approval_id}: deploy@web01 (key: devbox-ssh)", st.stdout)
 
         done = self.run_cli("ssh-done", approval_id)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(f"Ended SSH approval {approval_id}", done.stdout)
+
+        # Bare host auto-resolves user via `ssh -G` (or local user fallback)
+        r2 = self.run_cli("ssh-request", "--reason", "Quick check", "--minutes", "5", "web01")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("@web01", r2.stdout)
 
     def test_unreachable_broker(self):
         r = self.run_cli(
@@ -208,7 +247,6 @@ class OpRemoteIntegrationTests(unittest.TestCase):
         self.assertIn("can't reach the Mac broker", r.stderr)
 
     def test_git_ssh_sign_sets_socket(self):
-        # Put a fake ssh-keygen on PATH to verify git-ssh-sign exports SSH_AUTH_SOCK
         fake_bin = self.base / "fakebin"
         fake_bin.mkdir()
         fake_keygen = fake_bin / "ssh-keygen"

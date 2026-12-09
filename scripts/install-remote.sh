@@ -96,5 +96,5 @@ else
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
   }
   REMOTE_CMD="TARGET_BIN_DIR=$(shell_quote "$BIN_DIR") TARGET_BROKER_DIR=$(shell_quote "$BROKER_DIR") SYMLINK_OP=$SYMLINK_OP FORCE=$FORCE sh -c $(shell_quote "$(install_body)")"
-  tar -C "$REPO_DIR/remote" -cf - op-remote git-ssh-sign | ssh -T "$SSH_HOST" "$REMOTE_CMD"
+  tar -C "$REPO_DIR/remote" -cf - op-remote git-ssh-sign | ssh -T -a -x -o ForwardAgent=no "$SSH_HOST" "$REMOTE_CMD"
 fi

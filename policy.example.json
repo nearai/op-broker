@@ -1,7 +1,7 @@
 {
   "host_label": "devbox",
   "op_path": "",
-  "allowed_vaults": ["*"],
+  "allowed_vaults": ["Agents"],
   "ssh_keys": [
     "devbox-ssh",
     "devbox-git-signing"

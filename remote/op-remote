@@ -8,14 +8,16 @@ Nothing is stored on the remote host. If the Mac is asleep or offline, requests 
   op read [-n] [-o FILE] [--reason TEXT] op://Vault/Item/field
   op run [--env-file FILE]... [--reason TEXT] -- COMMAND [ARGS...]
         Environment variables whose value is an op:// reference (from the current
-        environment or the env files) are resolved with one approval, then COMMAND runs.
+        environment or the env files) are resolved with Touch ID approval, then COMMAND
+        runs. Note: stdout/stderr of COMMAND is not masked.
   op inject [-i TEMPLATE] [-o FILE] [--reason TEXT]
         Replaces {{ op://... }} placeholders (template from -i or stdin).
-  op ssh-request --reason TEXT [--minutes N] HOST...
-        Asks once to log in to these hosts for N minutes (default 15, usually 30 at most).
-        HOST is a name from the Mac's broker known_hosts; include any jump hosts. Once
-        approved, ssh, scp, rsync, etc. to those hosts do not prompt until the approval
-        ends. Prints an ID for ssh-done.
+  op ssh-request --reason TEXT [--minutes N] [--user USER] [--key KEY]... [USER@]HOST...
+        Asks once to log in to these user@host targets for N minutes (default 15, usually
+        30 at most). HOST is a name from the Mac's broker known_hosts; include any jump
+        hosts. If USER is omitted, op-remote resolves it via `ssh -G HOST` (falling back
+        to the local username). Once approved, matching ssh/scp/rsync logins do not prompt
+        until the approval ends. Prints an ID for ssh-done.
   op ssh-done ID
         Ends a timed SSH approval early. Run it as soon as the work is finished.
   op status
@@ -27,16 +29,20 @@ sentence (for ssh-request, at most 100 characters).
 SSH keys from 1Password: ssh uses ~/.op-broker/ssh-agent.sock (configured in ~/.ssh/config).
 Without ssh-request, every ssh login prompts with no reason shown.
 """
+import getpass
 import json
 import os
 import re
 import socket
+import subprocess
 import sys
 
 BROKER_DIR = os.path.expanduser(os.environ.get("OP_BROKER_DIR", "~/.op-broker"))
 SOCK = os.environ.get("OP_REMOTE_SOCK", os.path.join(BROKER_DIR, "secrets.sock"))
 AGENT_SOCK = os.environ.get("OP_REMOTE_AGENT_SOCK", os.path.join(BROKER_DIR, "ssh-agent.sock"))
 PLACEHOLDER = re.compile(r"\{\{\s*(op://[^}]+?)\s*\}\}")
+MAX_BATCH_REFS = 20
+MAX_BATCH_CHARS = 300
 
 
 def die(msg, code=1):
@@ -106,11 +112,31 @@ def request(payload, timeout=180):
     return json.loads(buf)
 
 
+def chunk_refs(refs):
+    """Split refs so every Touch ID prompt can display all requested secrets verbatim."""
+    batches, current, chars = [], [], 0
+    for ref in refs:
+        added = len(ref) + (2 if current else 0)
+        if current and (len(current) >= MAX_BATCH_REFS or chars + added > MAX_BATCH_CHARS):
+            batches.append(current)
+            current, chars = [ref], len(ref)
+        else:
+            current.append(ref)
+            chars += added
+    if current:
+        batches.append(current)
+    return batches
+
+
 def resolve(refs, reason):
-    resp = request({"v": 1, "action": "read", "refs": refs, "who": who(), "why": reason})
-    if not resp.get("ok"):
-        die(resp.get("error", "request failed"))
-    return resp["values"]
+    values = {}
+    caller = who()
+    for batch in chunk_refs(refs):
+        resp = request({"v": 1, "action": "read", "refs": batch, "who": caller, "why": reason})
+        if not resp.get("ok"):
+            die(resp.get("error", "request failed"))
+        values.update(resp["values"])
+    return values
 
 
 def parse(args, valued, flags):
@@ -140,13 +166,35 @@ def parse(args, valued, flags):
 
 
 def write_private(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        die(f"cannot write {path}: {e}")
     with os.fdopen(fd, "w") as f:
         f.write(data)
 
 
 def reason_of(opts):
     return (opts.get("--reason") or [None])[-1] or os.environ.get("OP_REMOTE_REASON")
+
+
+def resolve_ssh_user(host):
+    """Resolve effective SSH username for `host` via `ssh -G`, falling back to local user."""
+    try:
+        r = subprocess.run(["ssh", "-G", "--", host], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                if line.startswith("user "):
+                    user = line.split(None, 1)[1].strip()
+                    if user:
+                        return user
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        return getpass.getuser()
+    except Exception:
+        return os.environ.get("USER", "")
 
 
 def cmd_read(args):
@@ -220,16 +268,39 @@ def cmd_inject(args):
 
 
 def cmd_ssh_request(args):
-    opts, hosts, _ = parse(args, {"--reason", "--minutes"}, set())
+    opts, hosts, _ = parse(args, {"--reason", "--minutes", "--user", "--key"}, set())
     reason = reason_of(opts)
     minutes = (opts.get("--minutes") or ["15"])[-1]
+    default_user = (opts.get("--user") or [None])[-1]
+    keys = opts.get("--key")
     if not hosts or not reason or not re.fullmatch("[0-9]{1,4}", minutes):
-        die("usage: op ssh-request --reason TEXT [--minutes N] HOST...", 2)
-    resp = request({"v": 1, "action": "ssh-request", "hosts": hosts, "minutes": int(minutes),
-                    "who": who(), "why": reason})
+        die("usage: op ssh-request --reason TEXT [--minutes N] [--user USER] [--key KEY]... [USER@]HOST...", 2)
+    targets = []
+    for h in hosts:
+        if "@" in h:
+            targets.append(h)
+        elif default_user:
+            targets.append(f"{default_user}@{h}")
+        else:
+            user = resolve_ssh_user(h)
+            if not user:
+                die(f"could not determine SSH user for {h!r}; specify user@{h} or --user", 2)
+            targets.append(f"{user}@{h}")
+    payload = {
+        "v": 1,
+        "action": "ssh-request",
+        "hosts": targets,
+        "minutes": int(minutes),
+        "who": who(),
+        "why": reason,
+    }
+    if keys:
+        payload["keys"] = keys
+    resp = request(payload)
     if not resp.get("ok"):
         die(resp.get("error", "request failed"))
-    print(f"Approved for {resp['minutes']} min: {', '.join(resp['hosts'])}")
+    key_info = f" (key: {', '.join(resp['keys'])})" if resp.get("keys") else ""
+    print(f"Approved for {resp['minutes']} min{key_info}: {', '.join(resp['hosts'])}")
     print(f"Run ssh as usual. As soon as you're done: op ssh-done {resp['id']}")
 
 
@@ -245,9 +316,12 @@ def cmd_ssh_done(args):
 def cmd_status(_args):
     resp = request({"v": 1, "action": "ping"}, timeout=10)
     print(f"secrets: OK, Mac broker reachable (host label: {resp.get('host_label')})")
+    if resp.get("policy_error"):
+        print(f"policy: WARNING ({resp['policy_error']})")
     for a in resp.get("approvals") or []:
         left = (a["seconds_left"] + 59) // 60
-        print(f"ssh approval {a['id']}: {', '.join(a['hosts'])}; up to {left} min left; {a['why']}")
+        key_info = f" (key: {', '.join(a['keys'])})" if a.get("keys") else ""
+        print(f"ssh approval {a['id']}: {', '.join(a['hosts'])}{key_info}; up to {left} min left; {a['why']}")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(AGENT_SOCK)

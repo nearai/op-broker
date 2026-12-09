@@ -33,6 +33,19 @@ else
   fi
 fi
 
+# Never forward the Mac's unfiltered SSH agent, X11, or reuse multiplexed ControlMaster sockets.
+SSH_SAFE_OPTS=(
+  -T -a -x
+  -o BatchMode=yes
+  -o ForwardAgent=no
+  -o ForwardX11=no
+  -o ControlMaster=no
+  -o ControlPath=none
+  -o ControlPersist=no
+  -o PermitLocalCommand=no
+  -o ConnectTimeout=15
+)
+
 shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
@@ -42,7 +55,7 @@ while true; do
   start="$(date +%s)"
 
   if [ -z "$RDIR" ]; then
-    resolved="$(/usr/bin/ssh -T -o BatchMode=yes -o ConnectTimeout=15 "$HOST" \
+    resolved="$(/usr/bin/ssh "${SSH_SAFE_OPTS[@]}" "$HOST" \
       'mkdir -p "$HOME/.op-broker" && chmod 700 "$HOME/.op-broker" && printf "%s/.op-broker\n" "$HOME"' \
       2>/dev/null || true)"
     if [ -z "$resolved" ]; then
@@ -56,8 +69,9 @@ while true; do
 
   id="$(date +%s)-$$"
   q_rdir="$(shell_quote "$RDIR")"
-  /usr/bin/ssh -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 \
+  /usr/bin/ssh "${SSH_SAFE_OPTS[@]}" \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -R "$RDIR/secrets-$id.sock:$BASE/secrets.sock" \
     -R "$RDIR/agent-$id.sock:$BASE/agent.sock" \
     "$HOST" "cd -- $q_rdir \

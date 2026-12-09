@@ -13,8 +13,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Lint Python and shell scripts
@@ -22,10 +22,10 @@ jobs:
       - name: Run unit and integration tests
         run: make test
       - name: Build Swift Touch ID helper (macOS)
-        if: runner.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: make build
       - name: Verify AgentSecrets CLI usage exit code (macOS)
-        if: runner.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: |
           set +e
           ./bin/AgentSecrets
